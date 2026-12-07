@@ -57,6 +57,7 @@ class FakeSession:
         self.script = list(script or [])
         self.inserted = inserted_after_first_page
         self.calls = []
+        self.headers = {}
 
     def get(self, url, params=None, timeout=None):
         self.calls.append(dict(params))
@@ -105,7 +106,7 @@ def test_reads_back_to_lookback_and_stops():
     assert session.calls[0]["include_related"] == '["trigger","job"]'
 
 
-def test_run_created_during_read_is_kept_once():
+def test_run_pushed_across_a_page_boundary_is_kept_once():
     runs = [make_run(i, hours_ago=150 - i) for i in range(1, 150)]
     new_run = make_run(150, hours_ago=0)
     session = FakeSession(runs, inserted_after_first_page=[new_run])
@@ -193,3 +194,59 @@ def test_job_labels(project, env):
 def test_main_returns_1_when_env_is_missing(monkeypatch):
     monkeypatch.delenv("DBT_TOKEN", raising=False)
     assert main.main() == 1
+
+
+class StuckSession(FakeSession):
+    """An API that ignores `offset` and serves the first page every time."""
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append(dict(params))
+        return FakeResponse(200, {"data": self.runs[:main.PAGE_SIZE]})
+
+
+def test_api_that_ignores_offset_fails_instead_of_looping():
+    runs = [make_run(i, hours_ago=(300 - i) / 100) for i in range(1, 300)]
+    session = StuckSession(runs)
+    with pytest.raises(main.DbtApiError, match="not paging"):
+        main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep)
+    assert len(session.calls) == 2
+
+
+def test_page_cap_fails_the_read():
+    runs = [make_run(i, hours_ago=(1000 - i) / 1000) for i in range(1, 1000)]
+    session = FakeSession(runs)
+    with pytest.raises(main.DbtApiError, match="3 pages"):
+        main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep, max_pages=3)
+
+
+def test_run_without_created_at_is_skipped_and_paging_continues():
+    runs = [make_run(i, hours_ago=(400 - i) / 2) for i in range(1, 400)]
+    runs[-1]["created_at"] = None  # run 399, on the first page
+    got = main.fetch_runs_since(FakeSession(runs), "10206", NOW - timedelta(days=3), no_sleep)
+    assert sorted(r["id"] for r in got) == list(range(256, 399))
+
+
+def test_timeout_is_retried():
+    session = FakeSession([make_run(1, hours_ago=1)], script=[requests.Timeout("slow")])
+    got = main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep)
+    assert [r["id"] for r in got] == [1]
+
+
+def test_main_loads_to_the_configured_table(monkeypatch):
+    bq = FakeBigQuery()
+    session = FakeSession([make_run(1, hours_ago=1)])
+    for key, value in {
+        "DBT_TOKEN": "t", "DBT_ACCOUNT_ID": "10206", "BIGQUERY_PROJECT_NAME": "elt-project",
+        "BIGQUERY_DATASET_NAME": "el_dbt_cloud", "GOOGLE_CLOUD_PROJECT": "cru-data-orchestration-prod",
+        "CLOUD_RUN_EXECUTION": "dbt-run-history-x1",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(main.requests, "Session", lambda: session)
+    monkeypatch.setattr(main.bigquery, "Client", lambda project=None: bq)
+    monkeypatch.setattr(main, "datetime", type("FixedNow", (datetime,), {"now": staticmethod(lambda tz=None: NOW)}))
+    assert main.main() == 0
+    (rows, destination, config), = bq.loads
+    assert destination == TABLE
+    assert config.labels["dbt_run_history_env"] == "prod"
+    assert config.labels["dbt_run_history_session_id"] == "dbt-run-history-x1"
+    assert session.headers["Authorization"] == "Token t"

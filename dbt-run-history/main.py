@@ -32,6 +32,8 @@ TABLE_ID = "runs"
 PAGE_SIZE = 100  # the API's maximum
 HTTP_TIMEOUT = (10, 60)  # (connect, read) seconds
 MAX_ATTEMPTS = 5
+# The account starts about 230 runs a day; more pages than this means the API is not honoring `offset`.
+MAX_PAGES_PER_DAY = 20
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 
 APP_LABEL = "dbt_run_history"
@@ -108,17 +110,19 @@ def fetch_runs_since(
     account_id: str,
     since: datetime,
     sleep: Callable[[float], None] = time.sleep,
+    max_pages: int = 3 * MAX_PAGES_PER_DAY,
 ) -> list[dict[str, Any]]:
     """Every run created at or after `since`, newest first, each once.
 
     Pages by descending id, so a run created during the read pushes older runs to a later page
     (read twice, dropped by id) rather than skipping any. Stops at the first page that reaches back
-    past `since`.
+    past `since`. A full page with no new run, or reaching `max_pages`, means the API is not
+    paging, and fails the read rather than loop or write part of it.
     """
     url = f"{dbt_api_base()}/accounts/{account_id}/runs/"
     runs: dict[int, dict[str, Any]] = {}
     offset = 0
-    while True:
+    for _ in range(max_pages):
         params = {
             "order_by": "-id",
             "limit": PAGE_SIZE,
@@ -126,16 +130,23 @@ def fetch_runs_since(
             "include_related": '["trigger","job"]',
         }
         page = get_page(session, url, params, sleep).get("data") or []
+        before = len(runs)
         reached_since = False
         for run in page:
             created = parse_time(run.get("created_at"))
-            if created is None or created < since:
+            if created is None:
+                logger.warning(f"Skipping run {run.get('id')}: it has no created_at")
+                continue
+            if created < since:
                 reached_since = True
                 continue
             runs.setdefault(run["id"], run)
         if not page or reached_since or len(page) < PAGE_SIZE:
             return list(runs.values())
+        if len(runs) == before:
+            raise DbtApiError(f"page at offset {offset} added no new runs; the API is not paging")
         offset += PAGE_SIZE
+    raise DbtApiError(f"read {max_pages} pages without reaching {since.isoformat()}; the API is not paging")
 
 
 def to_row(run: dict[str, Any], loaded_at: datetime) -> dict[str, Any]:
@@ -207,7 +218,7 @@ def run(
 ) -> int:
     """Reads and appends the last `lookback_days` of runs. Returns the number of rows written."""
     since = now - timedelta(days=lookback_days)
-    runs = fetch_runs_since(session, account_id, since, sleep)
+    runs = fetch_runs_since(session, account_id, since, sleep, max_pages=lookback_days * MAX_PAGES_PER_DAY)
     if not runs:
         # The account runs hundreds of jobs a day; none at all means the token or API is wrong.
         raise DbtApiError(f"dbt Cloud returned no runs since {since.isoformat()}")
