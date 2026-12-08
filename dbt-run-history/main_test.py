@@ -232,11 +232,12 @@ def test_timeout_is_retried():
     assert [r["id"] for r in got] == [1]
 
 
-def test_main_loads_to_the_configured_table(monkeypatch):
+@pytest.mark.parametrize("raw_token", ["t", "t\n", "\ufefft \n"])
+def test_main_loads_to_the_configured_table(monkeypatch, raw_token):
     bq = FakeBigQuery()
     session = FakeSession([make_run(1, hours_ago=1)])
     for key, value in {
-        "DBT_TOKEN": "t", "DBT_ACCOUNT_ID": "10206", "BIGQUERY_PROJECT_NAME": "elt-project",
+        "DBT_TOKEN": raw_token, "DBT_ACCOUNT_ID": "10206", "BIGQUERY_PROJECT_NAME": "elt-project",
         "BIGQUERY_DATASET_NAME": "el_dbt_cloud", "GOOGLE_CLOUD_PROJECT": "cru-data-orchestration-prod",
         "CLOUD_RUN_EXECUTION": "dbt-run-history-x1",
     }.items():

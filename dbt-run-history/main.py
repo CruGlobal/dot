@@ -238,7 +238,7 @@ def setup_logging() -> None:
 def main() -> int:
     setup_logging()
     try:
-        token = os.environ["DBT_TOKEN"]
+        token = os.environ["DBT_TOKEN"].strip("\ufeff").strip()
         account_id = os.environ["DBT_ACCOUNT_ID"]
         table_ref = f"{os.environ['BIGQUERY_PROJECT_NAME']}.{os.environ['BIGQUERY_DATASET_NAME']}.{TABLE_ID}"
         lookback_days = int(os.environ.get("LOOKBACK_DAYS") or DEFAULT_LOOKBACK_DAYS)
