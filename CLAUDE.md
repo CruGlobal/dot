@@ -74,6 +74,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the push-not-poll pattern, 
 | Directory | Purpose |
 |-----------|---------|
 | `dbt-classify/` | Classifies a failed dbt Cloud run as transient (retryable) or not, for the dbt-retry-workflow. Reads run metadata + `run_results.json` (kept out of the Cloud Workflow, which can't hold the large artifact in a variable). Also returns what failed (run and job links, failed step, up to 5 failures with messages) for a failure alert, reading `sources.json` when a freshness step failed the run. |
+| `dbt-run-history/` | Cloud Run job, prod only. Daily copy of every dbt Cloud job's runs (last 3 days, re-read each time) into `el_dbt_cloud.runs`, with each run's whole API record as JSON; dbt Cloud keeps runs only 365 days. Rows repeat by design: dse-dbt keeps the newest per `run_id`. |
 | `dbt-trigger/` | Triggers dbt Cloud jobs via API. Accepts optional `cause` for tracking. |
 | `dbt-webhook/` | Receives dbt Cloud webhooks. Publishes every success to `dbt-job-completed` (plus `fabric-job-events` for mapped jobs) and every error to `dbt-retry-events`. |
 | `fivetran-trigger/` | Triggers Fivetran sync jobs |
