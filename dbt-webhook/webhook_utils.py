@@ -17,11 +17,15 @@ def verify_dbt_signature(request_body: bytes, signature: str, secret: str) -> bo
     value here.
 
     Returns True only when a secret is configured and the signature matches.
+    Leading and trailing whitespace in the secret is ignored.
     """
     if not signature:
         logger.warning("Missing dbt webhook signature")
         return False
 
+    # A newline saved with the secret (echo | gcloud secrets versions add)
+    # would otherwise change every computed signature.
+    secret = (secret or "").strip()
     if not secret:
         logger.error("DBT_WEBHOOK_SECRET is not set; rejecting webhook")
         return False
