@@ -75,6 +75,31 @@ def handle_unhandled_exception(exc_type, exc_value, exc_traceback):
     )
 
 
+def verify_fivetran_signature(request_body: bytes, signature: str, secret: str) -> bool:
+    """
+    Verify a Fivetran webhook's HMAC-SHA256 signature
+    (X-Fivetran-Signature-256) against the webhook secret.
+
+    Returns True only when a secret is configured and the signature matches.
+    A secret that is unset, empty or only whitespace rejects every request.
+    The secret is used exactly as stored, since live Fivetran signatures
+    already match that value.
+    """
+    if not secret or not secret.strip():
+        logger.error("FIVETRAN_SECRET is not set; rejecting webhook")
+        return False
+
+    try:
+        computed_hmac = hmac.new(
+            secret.encode("utf-8"), request_body, hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(computed_hmac, signature)
+
+    except Exception as e:
+        logger.exception(f"Error verifying Fivetran webhook signature: {str(e)}")
+        return False
+
+
 @functions_framework.http
 def webhook_handler(request):
     # Get request data and signature
@@ -82,13 +107,11 @@ def webhook_handler(request):
     signature = request.headers.get("X-Fivetran-Signature-256")
 
     if not signature:
+        logger.warning("Missing Fivetran webhook signature")
         return ("Missing signature", 400)
 
-    # Verify signature
-    computed_hmac = hmac.new(
-        fivetran_secret.encode("UTF-8"), request_body, hashlib.sha256
-    ).hexdigest()
-    if not hmac.compare_digest(computed_hmac, signature):
+    if not verify_fivetran_signature(request_body, signature, fivetran_secret):
+        logger.error("Invalid Fivetran webhook signature")
         return ("Invalid signature", 403)
 
     # Publish to Pub/Sub

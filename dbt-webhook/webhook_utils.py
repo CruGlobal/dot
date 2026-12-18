@@ -8,40 +8,36 @@ logger = logging.getLogger("primary_logger")
 
 def verify_dbt_signature(request_body: bytes, signature: str, secret: str) -> bool:
     """
-    Verify DBT Cloud webhook authentication.
-    DBT Cloud sends JWT Bearer tokens in Authorization header instead of HMAC signatures.
+    Verify a dbt Cloud webhook's HMAC-SHA256 signature.
 
-    Args:
-        request_body: Raw request body as bytes
-        signature: Authorization header value from DBT Cloud
-        secret: DBT webhook secret from environment (currently unused for JWT)
+    dbt Cloud signs the raw request body with the webhook secret and sends
+    the hex digest. Behind the API Gateway, that digest arrives in
+    X-Forwarded-Authorization (the gateway puts its own token in
+    Authorization), so the caller must pass the X-Forwarded-Authorization
+    value here.
 
-    Returns:
-        bool: True if signature is valid, False otherwise
+    Returns True only when a secret is configured and the signature matches.
+    Leading and trailing whitespace in the secret is ignored.
     """
     if not signature:
-        logger.warning("Missing authorization header for DBT webhook verification")
+        logger.warning("Missing dbt webhook signature")
+        return False
+
+    # A newline saved with the secret (echo | gcloud secrets versions add)
+    # would otherwise change every computed signature.
+    secret = (secret or "").strip()
+    if not secret:
+        logger.error("DBT_WEBHOOK_SECRET is not set; rejecting webhook")
         return False
 
     try:
-        # DBT Cloud sends JWT Bearer tokens, not HMAC signatures
-        # For now, accept any Bearer token (DBT handles authentication)
-        if signature.startswith("Bearer "):
-            logger.info("Valid JWT Bearer token received from DBT Cloud")
-            return True
-
-        # Fallback: Try HMAC validation for compatibility
         computed_hmac = hmac.new(
             secret.encode("utf-8"), request_body, hashlib.sha256
         ).hexdigest()
-
-        signature_valid = computed_hmac == signature
-        logger.debug(f"HMAC signature validation result: {signature_valid}")
-
-        return signature_valid
+        return hmac.compare_digest(computed_hmac, signature)
 
     except Exception as e:
-        logger.exception(f"Error verifying DBT webhook authentication: {str(e)}")
+        logger.exception(f"Error verifying dbt webhook signature: {str(e)}")
         return False
 
 
