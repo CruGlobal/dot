@@ -5,11 +5,17 @@ on:
     paths:
       - '**/*.py'
       - '**/requirements*.txt'
+      - '.github/workflows/run-tests.yml'
   push:
     branches: [main]
     paths:
       - '**/*.py'
       - '**/requirements*.txt'
+      - '.github/workflows/run-tests.yml'
+
+# Runs pull-request code (pip install + pytest), so the token gets read access only.
+permissions:
+  contents: read
 
 jobs:
   detect-changes:
@@ -20,6 +26,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # Later steps only read local git history; keep the token out of .git/config.
+          persist-credentials: false
 
       - name: Detect changed functions with tests
         id: changed
@@ -36,10 +44,16 @@ jobs:
             fi
           fi
 
+          # A change to this workflow tests every function that has a main_test.py, so the edit is proven on all of them.
+          WORKFLOW_CHANGED=false
+          if echo "$CHANGED" | grep -qxF ".github/workflows/run-tests.yml"; then
+            WORKFLOW_CHANGED=true
+          fi
+
           FUNCTIONS='[]'
           for dir in */; do
             dir="${dir%/}"
-            if echo "$CHANGED" | grep -q "^${dir}/" && [ -f "${dir}/main_test.py" ]; then
+            if [ -f "${dir}/main_test.py" ] && { [ "$WORKFLOW_CHANGED" = true ] || echo "$CHANGED" | grep -q "^${dir}/"; }; then
               FUNCTIONS=$(echo "$FUNCTIONS" | jq -c --arg d "$dir" '. + [$d]')
             fi
           done
@@ -57,6 +71,9 @@ jobs:
         function: ${{ fromJson(needs.detect-changes.outputs.functions) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # pytest runs pull-request code; keep the token out of .git/config.
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
