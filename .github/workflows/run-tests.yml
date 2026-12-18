@@ -1,11 +1,10 @@
 name: Run Tests
 
 on:
+  # Every pull request runs this workflow, so the "Tests passed" job always reports.
+  # detect-changes picks which functions to test. "edited" re-runs it when the base branch changes.
   pull_request:
-    paths:
-      - '**/*.py'
-      - '**/requirements*.txt'
-      - '.github/workflows/run-tests.yml'
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
     paths:
@@ -93,3 +92,23 @@ jobs:
         run: |
           cd ${{ matrix.function }}
           pytest -v
+
+  # Fixed-name result for the main branch ruleset's required check. Passes when nothing needed testing.
+  tests-passed:
+    name: Tests passed
+    needs: [detect-changes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check results
+        env:
+          DETECT_RESULT: ${{ needs.detect-changes.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "detect-changes: $DETECT_RESULT, test: $TEST_RESULT"
+          if [ "$DETECT_RESULT" != "success" ]; then
+            exit 1
+          fi
+          if [ "$TEST_RESULT" != "success" ] && [ "$TEST_RESULT" != "skipped" ]; then
+            exit 1
+          fi
