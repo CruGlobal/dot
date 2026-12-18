@@ -463,11 +463,11 @@ The function sits behind a Google API Gateway (ESPv2). The gateway calls the fun
 **The signing key must match:**
 - The signing key configured on the dbt Cloud webhook must match `dbt-webhook_DBT_WEBHOOK_SECRET` in Secret Manager. If they differ, every webhook returns 403 and no downstream workflow (Fabric, Hightouch, MPDX, retries) starts. dbt Cloud's **Test** button on the webhook shows the response code.
 - The key is stored in [1Password](https://start.1password.com/open/i?a=JYIIWWYNKNGGFKU535Y2OR2DOE&v=dhvopdqasf4myknupv5egnktui&i=iwbonr5ku3c5x5ktn2bxuiuu2m&h=cru-data-team.1password.com)
-- To rotate it, change it in dbt Cloud, add the same value as a new Secret Manager version, then redeploy the function right away (see [Secrets](#secrets)). Webhooks between the two steps return 403; re-run any dbt job whose downstream work was missed.
+- When the key changes on the dbt Cloud side (for example, the webhook is recreated), add the new value as a Secret Manager version and redeploy the function right away (see [Secrets](#secrets)). Webhooks in between return 403; re-run any dbt job whose downstream work was missed. The function ignores leading and trailing whitespace in the stored secret, so a newline saved with it does no harm.
 
 ### Fivetran Webhook Auth (Different Pattern)
 
-Fivetran uses `X-Fivetran-Signature-256` instead of `Authorization`, so the API Gateway does not intercept it. The `fivetran-webhook` function validates the HMAC directly. This is not affected by the gateway rewrite issue.
+Fivetran sends its signature in `X-Fivetran-Signature-256` instead of `Authorization`, so the gateway leaves it where it is. The `fivetran-webhook` function validates the HMAC from that header directly.
 
 ## Secrets
 
@@ -502,7 +502,7 @@ The message also reaches other teams' subscriptions and push-list entries filter
 **How to send one:**
 1. Get the gateway hostname with the `gcloud api-gateway gateways describe` command in [API Gateway Gotchas](#api-gateway-gotchas). The path is `/dbt-webhook`.
 2. Start from a real payload: the function logs every payload it receives (`DBT webhook payload:` in Cloud Logging). Copy one with `eventType` `job.run.completed`, set `data.jobId` and `data.jobName` to the job you want, `data.runId` to `"0"`, and `data.runStatus`/`data.runStatusCode` to `Success`/`10`.
-3. Save the body to a file and sign that exact file: the HMAC-SHA256 hex digest of its bytes, keyed with the signing key from 1Password (for example `openssl dgst -sha256 -hmac "$KEY" < body.json | awk '{print $NF}'`, reading `KEY` with `read -s` so it stays out of shell history). Send the digest as the `Authorization` header with no `Bearer` prefix, and send the same file as the body (`--data-binary @body.json`, since `-d` changes the bytes).
+3. Save the body to a file and sign that exact file: the HMAC-SHA256 hex digest of its bytes, keyed with the signing key from 1Password (for example, after `read -rs KEY && export KEY`: `python3 -c 'import hashlib,hmac,os,sys; print(hmac.new(os.environ["KEY"].encode(), sys.stdin.buffer.read(), hashlib.sha256).hexdigest())' < body.json`, which keeps the key out of shell history and off the command line). Send the digest as the `Authorization` header with no `Bearer` prefix, and send the same file as the body (`--data-binary @body.json`, since `-d` changes the bytes).
 4. A 403 means the signature does not match: check that the signed bytes and the sent bytes are the same, and that the key is current.
 
 **What a job id starts:**

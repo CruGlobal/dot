@@ -521,6 +521,22 @@ def test_valid_signature_in_authorization_only_rejected(mock_publisher):
     mock_publisher.publish.assert_not_called()
 
 
+@mock.patch.object(main, "dbt_webhook_secret", "test-secret\n")
+@mock.patch.object(main, "publisher")
+def test_trailing_newline_in_secret_ignored(mock_publisher):
+    """A newline saved with the secret does not break a correct signature."""
+    mock_future = mock.Mock()
+    mock_future.result.return_value = "msg-123"
+    mock_publisher.publish.return_value = mock_future
+
+    payload = make_dbt_webhook_payload(status="Success", status_code=10)
+    request = make_mock_request(payload)
+
+    response = main.webhook_handler(request)
+
+    assert response[1] == 200
+
+
 @mock.patch.object(main, "dbt_webhook_secret", None)
 @mock.patch.object(main, "publisher")
 def test_missing_secret_rejects_every_request(mock_publisher):
