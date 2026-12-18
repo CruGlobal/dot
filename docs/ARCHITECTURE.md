@@ -462,7 +462,7 @@ The function sits behind a Google API Gateway (ESPv2). The gateway calls the fun
 
 **The signing key must match:**
 - The signing key configured on the dbt Cloud webhook must match `dbt-webhook_DBT_WEBHOOK_SECRET` in Secret Manager. If they differ, every webhook returns 403 and no downstream workflow (Fabric, Hightouch, MPDX, retries) starts. dbt Cloud's **Test** button on the webhook shows the response code.
-- The key is stored in [1Password](https://start.1password.com/open/i?a=JYIIWWYNKNGGFKU535Y2OR2DOE&v=dhvopdqasf4myknupv5egnktui&i=iwbonr5ku3c5x5ktn2bxuiuu2m&h=cru-data-team.1password.com)
+- The key is stored in the data team's 1Password.
 - When the key changes on the dbt Cloud side (for example, the webhook is recreated), add the new value as a Secret Manager version and redeploy the function right away (see [Secrets](#secrets)). Webhooks in between return 403; re-run any dbt job whose downstream work was missed. The function ignores leading and trailing whitespace in the stored secret, so a newline saved with it does no harm.
 
 ### Fivetran Webhook Auth (Different Pattern)
@@ -475,10 +475,10 @@ All secrets are stored in GCP Secret Manager in project `cru-data-orchestration-
 
 | Secret Name | Purpose | 1Password |
 |-------------|---------|-----------|
-| `dbt-webhook_DBT_WEBHOOK_SECRET` | dbt Cloud webhook signing key — must match the key configured in dbt Cloud webhooks | [1Password](https://start.1password.com/open/i?a=JYIIWWYNKNGGFKU535Y2OR2DOE&v=dhvopdqasf4myknupv5egnktui&i=iwbonr5ku3c5x5ktn2bxuiuu2m&h=cru-data-team.1password.com) |
-| `hightouch-workflow_API_KEY` | Hightouch API Bearer token for triggering sync sequences | [1Password](https://start.1password.com/open/i?a=JYIIWWYNKNGGFKU535Y2OR2DOE&v=dhvopdqasf4myknupv5egnktui&i=wnn3jvjm5cjblksxog3xjhlb5q&h=cru-data-team.1password.com) |
-| `mpdx-webhook_URL_PROD` | MPDX production webhook URL (called after Hightouch sync completes) | [1Password](https://start.1password.com/open/i?a=JYIIWWYNKNGGFKU535Y2OR2DOE&v=dhvopdqasf4myknupv5egnktui&i=lav6dc7lszmaccvmfhd22otqpq&h=cru-data-team.1password.com) |
-| `mpdx-webhook_URL_STAGE` | MPDX stage webhook URL | [1Password](https://start.1password.com/open/i?a=JYIIWWYNKNGGFKU535Y2OR2DOE&v=dhvopdqasf4myknupv5egnktui&i=5fujvlyilt6ucudxdc2qvohvoa&h=cru-data-team.1password.com) |
+| `dbt-webhook_DBT_WEBHOOK_SECRET` | dbt Cloud webhook signing key — must match the key configured in dbt Cloud webhooks | the data team's 1Password |
+| `hightouch-workflow_API_KEY` | Hightouch API Bearer token for triggering sync sequences | the data team's 1Password |
+| `mpdx-webhook_URL_PROD` | MPDX production webhook URL (called after Hightouch sync completes) | the data team's 1Password |
+| `mpdx-webhook_URL_STAGE` | MPDX stage webhook URL | the data team's 1Password |
 | `fabric-workflow_AZURE_CLIENT_ID` | Azure service principal client ID for Fabric API | Secret Manager only |
 | `fabric-workflow_AZURE_CLIENT_SECRET` | Azure service principal client secret for Fabric API | Secret Manager only |
 | `fabric-workflow_AZURE_TENANT_ID` | Azure tenant ID for Fabric API | Secret Manager only |
@@ -501,12 +501,12 @@ The message also reaches other teams' subscriptions and push-list entries filter
 
 **How to send one:**
 1. Get the gateway hostname with the `gcloud api-gateway gateways describe` command in [API Gateway Gotchas](#api-gateway-gotchas). The path is `/dbt-webhook`.
-2. Start from a real payload: the function logs every payload it receives (`DBT webhook payload:` in Cloud Logging). Copy one with `eventType` `job.run.completed`, set `data.jobId` and `data.jobName` to the job you want, `data.runId` to `"0"`, and `data.runStatus`/`data.runStatusCode` to `Success`/`10`.
+2. Start from a real payload: the function logs every payload it accepts (`DBT webhook payload:` in Cloud Logging). Copy one with `eventType` `job.run.completed`, set `data.jobId` and `data.jobName` to the job you want, `data.runId` to `"0"`, and `data.runStatus`/`data.runStatusCode` to `Success`/`10`.
 3. Save the body to a file and sign that exact file: the HMAC-SHA256 hex digest of its bytes, keyed with the signing key from 1Password (for example, after `read -rs KEY && export KEY`: `python3 -c 'import hashlib,hmac,os,sys; print(hmac.new(os.environ["KEY"].encode(), sys.stdin.buffer.read(), hashlib.sha256).hexdigest())' < body.json`, which keeps the key out of shell history and off the command line). Send the digest as the `Authorization` header with no `Bearer` prefix, and send the same file as the body (`--data-binary @body.json`, since `-d` changes the bytes).
 4. A 403 means the signature does not match: check that the signed bytes and the sent bytes are the same, and that the key is current.
 
 **What a job id starts:**
-- **163545 (US Donations)** starts the prod Fabric notebook. **This runs the production notebook against prod data. It is not a smoke test.** The request returns 200 in milliseconds; the workflow then starts the notebook in the prod workspace (a full reload of every table, ~35-40 min) and reports the outcome about 1 hour later. Check it with `gcloud workflows executions list fabric-job-workflow --location=us-central1 --project=cru-data-orchestration-prod`. There is no way to test the Azure token without also starting the notebook. Publishing with `enable_monitoring: false` in the payload still runs the notebook; it only skips the 1-hour status check.
+- **163545 (US Donations)** starts the prod Fabric notebook. **This runs the production notebook against prod data. It is not a smoke test.** The request returns 200 in milliseconds; the workflow then starts the notebook in the prod workspace (a full reload of every table, ~35-40 min) and reports the outcome about 1 hour later. Check it with `gcloud workflows executions list fabric-job-workflow --location=us-central1 --project=<prod orchestration project>`. There is no way to test the Azure token without also starting the notebook. Publishing with `enable_monitoring: false` in the payload still runs the notebook; it only skips the 1-hour status check.
 - **1032903 (NetSuite prod)** starts the prod Hightouch sequence, then MPDX. **1032904 (NetSuite beta-prod)** starts the stage Hightouch sequence.
 - These, and any job in `dbt_job_to_hightouch` (cru-terraform `dot/prod/workflow.tf`), start real work for any `runId`.
 
