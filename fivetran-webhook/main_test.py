@@ -96,3 +96,27 @@ def test_garbage_signature_is_rejected(mock_publisher):
 
     assert response[1] == 403
     mock_publisher.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("secret", ["", "   ", "\n", None])
+def test_missing_secret_rejects_every_request(mock_publisher, secret):
+    """With FIVETRAN_SECRET unset, empty or only whitespace, even a request
+    signed with that empty key is rejected and nothing is published."""
+    body = make_body()
+    req = make_request(body, {SIGNATURE_HEADER: sign(body, "")})
+
+    with mock.patch.object(main, "fivetran_secret", secret):
+        response = main.webhook_handler(req)
+
+    assert response[1] == 403
+    mock_publisher.publish.assert_not_called()
+
+
+def test_non_ascii_signature_is_rejected(mock_publisher):
+    """A signature hmac.compare_digest cannot compare is rejected, not a crash."""
+    req = make_request(make_body(), {SIGNATURE_HEADER: "é" * 64})
+
+    response = main.webhook_handler(req)
+
+    assert response[1] == 403
+    mock_publisher.publish.assert_not_called()
