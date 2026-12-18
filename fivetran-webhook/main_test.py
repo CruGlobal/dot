@@ -101,9 +101,9 @@ def test_garbage_signature_is_rejected(mock_publisher):
 @pytest.mark.parametrize("secret", ["", "   ", "\n", None])
 def test_missing_secret_rejects_every_request(mock_publisher, secret):
     """With FIVETRAN_SECRET unset, empty or only whitespace, even a request
-    signed with that empty key is rejected and nothing is published."""
+    signed with that same key is rejected and nothing is published."""
     body = make_body()
-    req = make_request(body, {SIGNATURE_HEADER: sign(body, "")})
+    req = make_request(body, {SIGNATURE_HEADER: sign(body, secret or "")})
 
     with mock.patch.object(main, "fivetran_secret", secret):
         response = main.webhook_handler(req)

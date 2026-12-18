@@ -107,9 +107,11 @@ def webhook_handler(request):
     signature = request.headers.get("X-Fivetran-Signature-256")
 
     if not signature:
+        logger.warning("Missing Fivetran webhook signature")
         return ("Missing signature", 400)
 
     if not verify_fivetran_signature(request_body, signature, fivetran_secret):
+        logger.error("Invalid Fivetran webhook signature")
         return ("Invalid signature", 403)
 
     # Publish to Pub/Sub
