@@ -260,7 +260,9 @@ def webhook_handler(request):
       - Failure → dbt-retry-events topic
       - Cancelled/other → logged and ignored (200 response)
 
-    dbt Cloud sends webhooks with JWT Bearer tokens in the Authorization header.
+    dbt Cloud signs each webhook with HMAC-SHA256. The API Gateway moves that
+    signature from Authorization to X-Forwarded-Authorization, so that is the
+    header checked here.
     The dbt Cloud webhook should be configured at the account level with an empty
     job list so ALL job completions are received.
     """
@@ -268,7 +270,7 @@ def webhook_handler(request):
 
     try:
         request_body = request.get_data()
-        signature = request.headers.get("authorization")
+        signature = request.headers.get("X-Forwarded-Authorization")
 
         if not signature:
             logger.warning("Missing DBT signature header")

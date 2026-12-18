@@ -304,7 +304,7 @@ When testing workflow YAML directly via `gcloud workflows deploy` (not through T
 
 ### API Gateway Gotchas
 
-**The gateway hostname does NOT match the Terraform output pattern.** The `dbt_gateway_url` Terraform output uses the pattern `<gateway-id>-<region>.gateway.dev` (e.g., `dbt-webhook-handler-gateway-us-central1.gateway.dev`). But the actual deployed hostname includes a random suffix: `dbt-webhook-handler-gateway-6sk89xvx.uc.gateway.dev`. Always get the real hostname from:
+**The gateway hostname does NOT match the Terraform output pattern.** The `dbt_gateway_url` Terraform output uses the pattern `<gateway-id>-<region>.gateway.dev`, but the deployed hostname has a random suffix (`<gateway-id>-<suffix>.uc.gateway.dev`). Always get the real hostname from:
 
 ```bash
 gcloud api-gateway gateways describe dbt-webhook-handler-gateway \
@@ -312,11 +312,7 @@ gcloud api-gateway gateways describe dbt-webhook-handler-gateway \
   --format='value(defaultHostname)'
 ```
 
-Using the Terraform output pattern instead of the actual hostname will return 404. This applies to any URL configured externally (dbt Cloud webhooks, documentation, manual trigger scripts).
-
-**Current gateway hostnames:**
-- dbt-webhook: `dbt-webhook-handler-gateway-6sk89xvx.uc.gateway.dev`
-- fivetran-webhook: `fivetran-webhook-handler-gateway-6sk89xvx.uc.gateway.dev`
+Using the Terraform output pattern instead of the actual hostname will return 404. This applies to any URL configured externally (dbt Cloud webhooks, manual trigger scripts). The fivetran-webhook gateway is `fivetran-webhook-handler-gateway` in the same project. Hostnames are not written in this repo.
 
 ## Adding a New Fivetran-Triggered dbt Job
 
@@ -454,38 +450,20 @@ A persistent fail-open alerts through the Datadog monitor "DSE dbt trigger gate 
 
 ## Webhook Authentication
 
-### How dbt Cloud Webhook Auth Works (and Why We Don't Validate the Bearer Token)
+### How dbt Cloud Webhook Auth Works
 
-dbt Cloud webhooks use HMAC-SHA256 for authentication. When dbt Cloud sends a webhook, it computes `HMAC-SHA256(signing_key, request_body)` and sends the hex digest in the `Authorization` header (no `Bearer` prefix). The [dbt Cloud docs](https://docs.getdbt.com/docs/deploy/webhooks#validate-a-webhook) show this validation pattern:
+dbt Cloud signs each webhook: it computes `HMAC-SHA256(signing_key, request_body)` and sends the hex digest in the `Authorization` header, with no `Bearer` prefix ([dbt Cloud docs](https://docs.getdbt.com/docs/deploy/webhooks#validate-a-webhook)).
 
-```python
-auth_header = request.headers.get('authorization', None)
-app_secret = os.environ['MY_DBT_CLOUD_AUTH_TOKEN'].encode('utf-8')
-signature = hmac.new(app_secret, request_body, hashlib.sha256).hexdigest()
-return signature == auth_header
-```
+The function sits behind a Google API Gateway (ESPv2). The gateway calls the function with its own Google-signed token in `Authorization` (`Bearer eyJ...`) and moves the caller's original `Authorization` value to `X-Forwarded-Authorization`. So:
 
-However, our Cloud Function sits behind a Google API Gateway (ESPv2). The gateway intercepts the `Authorization` header, replaces the original HMAC value with its own JWT (prefixed with `Bearer`), and forwards the rewritten request to the Cloud Function. The function never sees the original HMAC signature.
+- `dbt-webhook` reads the signature from `X-Forwarded-Authorization`, computes the HMAC of the raw body with `DBT_WEBHOOK_SECRET`, and compares the two with `hmac.compare_digest`.
+- A missing `X-Forwarded-Authorization` returns 400. A wrong signature, or no `DBT_WEBHOOK_SECRET` set, returns 403. Nothing is published either way.
+- The gateway's own token in `Authorization` is never trusted as proof that dbt Cloud sent the request.
 
-**The result:**
-- The `Authorization` header the function receives starts with `Bearer eyJ...` (a gateway JWT)
-- This is NOT the dbt Cloud signing key and NOT the HMAC signature
-- The original HMAC value is gone — the gateway consumed it
-
-**What this means for the code (`webhook_utils.py`):**
-- Bearer tokens are accepted without validation because the value is the gateway JWT, not a dbt Cloud credential
-- The HMAC validation path exists for direct calls that bypass the gateway (e.g., manual `curl` testing without the `Bearer` prefix)
-- **DO NOT** add Bearer token validation — it will always fail and will break all downstream pipelines
-
-**The signing key still matters:**
-- The signing key configured in dbt Cloud must match `dbt-webhook_DBT_WEBHOOK_SECRET` in Secret Manager
-- dbt Cloud uses this key to compute the HMAC it sends — if they don't match, dbt Cloud's own endpoint test fails
+**The signing key must match:**
+- The signing key configured on the dbt Cloud webhook must match `dbt-webhook_DBT_WEBHOOK_SECRET` in Secret Manager. If they differ, every webhook returns 403 and no downstream workflow (Fabric, Hightouch, MPDX, retries) starts. dbt Cloud's **Test** button on the webhook shows the response code.
 - The key is stored in [1Password](https://start.1password.com/open/i?a=JYIIWWYNKNGGFKU535Y2OR2DOE&v=dhvopdqasf4myknupv5egnktui&i=iwbonr5ku3c5x5ktn2bxuiuu2m&h=cru-data-team.1password.com)
-
-**What protects us:**
-- The API Gateway URL is not publicly discoverable
-- The gateway requires proper routing from dbt Cloud's webhook infrastructure
-- The HMAC path validates direct calls
+- To rotate it, change it in dbt Cloud, add the same value as a new Secret Manager version, then redeploy the function right away (see [Secrets](#secrets)). Webhooks between the two steps return 403; re-run any dbt job whose downstream work was missed.
 
 ### Fivetran Webhook Auth (Different Pattern)
 
@@ -517,90 +495,22 @@ Sometimes you need to trigger a downstream workflow without running the full ups
 
 ### Trigger via dbt-webhook (simulates a dbt Cloud completion)
 
-This sends a POST to the dbt-webhook Cloud Function as if dbt Cloud sent it. The function validates the signing key, publishes to the appropriate Pub/Sub topics, and all downstream workflows fire normally.
+This sends a POST to the dbt-webhook gateway as if dbt Cloud sent it. The function checks the signature, publishes to the appropriate Pub/Sub topics, and all downstream workflows fire normally.
 
 The message also reaches other teams' subscriptions and push-list entries filtered on that job ([Subscribe to dbt job success](SUBSCRIBE_TO_DBT_JOB_SUCCESS.md)). Keep `runId` at `"0"`: the guide tells those teams to skip a `"0"` as a hand-made test. To make their apps act, for example after an outage, re-run the dbt job instead.
 
-To send a team the test message the guide offers, first confirm with the team that its endpoint skips a `"0"`, and check that its job id is not in the Fabric mapping (`dbt-webhook/webhook_utils.py`) or in `dbt_job_to_hightouch` (cru-terraform `dot/prod/workflow.tf`): those start real work for any `runId`. Then fill in the job in this template. Left unfilled, it matches no team's job filter and starts no work.
+**How to send one:**
+1. Get the gateway hostname with the `gcloud api-gateway gateways describe` command in [API Gateway Gotchas](#api-gateway-gotchas). The path is `/dbt-webhook`.
+2. Start from a real payload: the function logs every payload it receives (`DBT webhook payload:` in Cloud Logging). Copy one with `eventType` `job.run.completed`, set `data.jobId` and `data.jobName` to the job you want, `data.runId` to `"0"`, and `data.runStatus`/`data.runStatusCode` to `Success`/`10`.
+3. Save the body to a file and sign that exact file: the HMAC-SHA256 hex digest of its bytes, keyed with the signing key from 1Password (for example `openssl dgst -sha256 -hmac "$KEY" < body.json | awk '{print $NF}'`, reading `KEY` with `read -s` so it stays out of shell history). Send the digest as the `Authorization` header with no `Bearer` prefix, and send the same file as the body (`--data-binary @body.json`, since `-d` changes the bytes).
+4. A 403 means the signature does not match: check that the signed bytes and the sent bytes are the same, and that the key is current.
 
-**Test message for a subscribing team:**
-```bash
-curl -s -X POST "https://dbt-webhook-handler-gateway-6sk89xvx.uc.gateway.dev/dbt-webhook" \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <DBT_WEBHOOK_SECRET>" \
-  -d '{
-    "eventType": "job.run.completed",
-    "accountId": "10206",
-    "data": {
-      "jobId": "<team job id>",
-      "jobName": "<team job name>",
-      "runId": "0",
-      "runStatus": "Success",
-      "runStatusCode": 10,
-      "runStatusMessage": "Success",
-      "environmentId": "17055"
-    }
-  }'
-```
+**What a job id starts:**
+- **163545 (US Donations)** starts the prod Fabric notebook. **This runs the production notebook against prod data. It is not a smoke test.** The request returns 200 in milliseconds; the workflow then starts the notebook in the prod workspace (a full reload of every table, ~35-40 min) and reports the outcome about 1 hour later. Check it with `gcloud workflows executions list fabric-job-workflow --location=us-central1 --project=cru-data-orchestration-prod`. There is no way to test the Azure token without also starting the notebook. Publishing with `enable_monitoring: false` in the payload still runs the notebook; it only skips the 1-hour status check.
+- **1032903 (NetSuite prod)** starts the prod Hightouch sequence, then MPDX. **1032904 (NetSuite beta-prod)** starts the stage Hightouch sequence.
+- These, and any job in `dbt_job_to_hightouch` (cru-terraform `dot/prod/workflow.tf`), start real work for any `runId`.
 
-**Prerequisites:**
-- The `DBT_WEBHOOK_SECRET` from 1Password or Secret Manager
-- The webhook endpoint URL: `https://dbt-webhook-handler-gateway-6sk89xvx.uc.gateway.dev/dbt-webhook`
-
-**Trigger Fabric Notebook (US Donations, job 163545):**
-
-> **This runs the production notebook against prod data. It is not a smoke test.** The curl returns
-> 200 in milliseconds; the workflow then starts notebook `84bf60cb-…` in prod workspace `c2bafcfd-…`
-> (a full reload of every table, ~35-40 min) and reports the outcome about 1 hour later. Check it with
-> `gcloud workflows executions list fabric-job-workflow --location=us-central1 --project=cru-data-orchestration-prod`.
-> There is no way to test the Azure token without also starting the notebook. Publishing with
-> `enable_monitoring: false` in the payload still runs the notebook; it only skips the 1-hour status check.
-
-```bash
-curl -s -X POST "https://dbt-webhook-handler-gateway-6sk89xvx.uc.gateway.dev/dbt-webhook" \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <DBT_WEBHOOK_SECRET>" \
-  -d '{
-    "eventType": "job.run.completed",
-    "accountId": "10206",
-    "data": {
-      "jobId": "163545",
-      "jobName": "US Donations",
-      "runId": "0",
-      "runStatus": "Success",
-      "runStatusCode": 10,
-      "runStatusMessage": "Success",
-      "environmentId": "0"
-    }
-  }'
-```
-
-**Trigger Hightouch → MPDX (NetSuite prod, job 1032903):**
-```bash
-curl -s -X POST "https://dbt-webhook-handler-gateway-6sk89xvx.uc.gateway.dev/dbt-webhook" \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <DBT_WEBHOOK_SECRET>" \
-  -d '{
-    "eventType": "job.run.completed",
-    "accountId": "10206",
-    "data": {
-      "jobId": "1032903",
-      "jobName": "NetSuite for MPDX",
-      "runId": "0",
-      "runStatus": "Success",
-      "runStatusCode": 10,
-      "runStatusMessage": "Success",
-      "environmentId": "0"
-    }
-  }'
-```
-
-**Trigger Hightouch → MPDX (NetSuite beta-prod, job 1032904):**
-```bash
-# Same as above but with jobId "1032904" — triggers stage Hightouch sequence
-```
-
-Replace `<DBT_WEBHOOK_SECRET>` with the signing key from 1Password.
+**Test message for a subscribing team:** first confirm with the team that its endpoint skips a `"0"`, and check that its job id is not in the Fabric mapping (`dbt-webhook/webhook_utils.py`) or in `dbt_job_to_hightouch`. Then send its job id as above.
 
 ### After Secret Rotation
 
@@ -615,4 +525,4 @@ When you update a secret that a Cloud Function reads, its running instances stil
 
 1. **Cloud Logging** in `cru-data-orchestration-prod` — filter: `resource.type="cloud_run_revision" resource.labels.service_name="dbt-webhook"`. Look for `200` responses.
 2. **Cloud Workflows** — check the relevant workflow's Executions tab for a new execution.
-3. A `200` response from the curl means the webhook was accepted and published to Pub/Sub. Downstream workflow execution is asynchronous.
+3. A `200` response means the webhook was accepted and published to Pub/Sub. Downstream workflow execution is asynchronous.

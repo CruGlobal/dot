@@ -16,47 +16,32 @@ logger = logging.getLogger("primary_logger")
 
 def verify_dbt_signature(request_body: bytes, signature: str, secret: str) -> bool:
     """
-    Verify dbt Cloud webhook authentication.
+    Verify a dbt Cloud webhook's HMAC-SHA256 signature.
 
-    Two paths:
-      - Bearer tokens: Accepted without validation (see WARNING below)
-      - HMAC signatures: Validated against the webhook secret
+    dbt Cloud signs the raw request body with the webhook secret and sends
+    the hex digest. Behind the API Gateway, that digest arrives in
+    X-Forwarded-Authorization (the gateway puts its own token in
+    Authorization), so the caller must pass the X-Forwarded-Authorization
+    value here. See docs/ARCHITECTURE.md "Webhook Authentication".
 
-    WARNING — DO NOT add Bearer token validation here. The API Gateway
-    rewrites the original dbt Cloud Authorization header with its own JWT
-    before forwarding to this function. The token value this function
-    receives is NOT the dbt Cloud signing key — it is an unrelated gateway
-    JWT. Attempting to validate it against the webhook secret will always
-    fail and will break ALL downstream pipelines (Fabric, Hightouch, MPDX).
-    See docs/ARCHITECTURE.md "Webhook Authentication" for the full
-    explanation of why this works this way.
+    Returns True only when a secret is configured and the signature matches.
     """
     if not signature:
-        logger.warning("Missing authorization header for DBT webhook verification")
+        logger.warning("Missing dbt webhook signature")
+        return False
+
+    if not secret:
+        logger.error("DBT_WEBHOOK_SECRET is not set; rejecting webhook")
         return False
 
     try:
-        if signature.startswith("Bearer "):
-            # Gateway JWT — not the original dbt Cloud key. Do not validate.
-            # See docstring WARNING and docs/ARCHITECTURE.md for details.
-            logger.info("Bearer token received via API Gateway — accepted")
-            return True
-
-        if not secret:
-            logger.warning("No webhook secret configured — cannot validate HMAC signature")
-            return False
-
         computed_hmac = hmac.new(
             secret.encode("utf-8"), request_body, hashlib.sha256
         ).hexdigest()
-
-        signature_valid = hmac.compare_digest(computed_hmac, signature)
-        logger.debug(f"HMAC signature validation result: {signature_valid}")
-
-        return signature_valid
+        return hmac.compare_digest(computed_hmac, signature)
 
     except Exception as e:
-        logger.exception(f"Error verifying DBT webhook authentication: {str(e)}")
+        logger.exception(f"Error verifying dbt webhook signature: {str(e)}")
         return False
 
 
