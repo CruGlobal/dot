@@ -2,7 +2,7 @@ name: Run Tests
 
 on:
   # Every pull request runs this workflow, so the "Tests passed" job always reports.
-  # detect-changes picks which functions to test. "edited" re-runs it when the base branch changes.
+  # detect-changes picks which functions to test. "edited" re-runs the workflow on title, body or base-branch changes.
   pull_request:
     types: [opened, synchronize, reopened, edited]
   push:
