@@ -11,11 +11,14 @@ Tests verify:
 """
 
 import pytest
+import hashlib
+import hmac
 import logging
 import sys
 import json
 from unittest import mock
 from flask import Request
+from werkzeug.datastructures import Headers
 
 # main is imported by conftest.py with mocked GCP credentials
 import main
@@ -56,14 +59,35 @@ def make_dbt_webhook_payload(status="Success", status_code=10, job_id="54170"):
     }
 
 
-def make_mock_request(payload, signature="Bearer test-secret"):
-    """Build a mock Flask request with the given payload and auth header.
-    Default signature uses the test-secret configured in conftest.py."""
+# The API Gateway puts its own token in Authorization and moves dbt Cloud's
+# signature to X-Forwarded-Authorization. Tests build requests the same way.
+GATEWAY_TOKEN = "Bearer gateway-issued-token"
+
+
+def sign(body, secret="test-secret"):
+    """HMAC-SHA256 hex digest of the body, as dbt Cloud sends it.
+    Default secret is the DBT_WEBHOOK_SECRET configured in conftest.py."""
+    return hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
+def make_request_from_body(body, signature=None):
+    """Mock Flask request as it arrives from the API Gateway. With no
+    signature given, the body is signed with the configured secret."""
     mock_req = mock.Mock(spec=Request)
-    body = json.dumps(payload).encode("utf-8")
     mock_req.get_data.return_value = body
-    mock_req.headers = {"authorization": signature}
+    headers = Headers({"Authorization": GATEWAY_TOKEN})
+    if signature is None:
+        signature = sign(body)
+    if signature:
+        headers["X-Forwarded-Authorization"] = signature
+    mock_req.headers = headers
     return mock_req
+
+
+def make_mock_request(payload, signature=None):
+    """Build a mock gateway request for the payload, signed unless a
+    signature is given ("" leaves the signature header out)."""
+    return make_request_from_body(json.dumps(payload).encode("utf-8"), signature)
 
 
 # ---------------------------------------------------------------------------
@@ -392,10 +416,9 @@ def test_non_completion_event_returns_200(mock_publisher):
 
 
 def test_missing_signature_returns_400():
-    """Request without Authorization header returns 400."""
-    mock_req = mock.Mock(spec=Request)
-    mock_req.get_data.return_value = b"{}"
-    mock_req.headers = {}
+    """Request with only the gateway's Authorization header (no
+    X-Forwarded-Authorization) returns 400."""
+    mock_req = make_request_from_body(b"{}", signature="")
 
     response = main.webhook_handler(mock_req)
 
@@ -405,9 +428,7 @@ def test_missing_signature_returns_400():
 
 def test_invalid_json_returns_400():
     """Request with invalid JSON returns 400."""
-    mock_req = mock.Mock(spec=Request)
-    mock_req.get_data.return_value = b"not json"
-    mock_req.headers = {"authorization": "Bearer test-secret"}
+    mock_req = make_request_from_body(b"not json")
 
     response = main.webhook_handler(mock_req)
 
@@ -436,51 +457,94 @@ def test_pubsub_error_returns_500(mock_publisher):
 
 @mock.patch.object(main, "publisher")
 def test_valid_hmac_signature_accepted(mock_publisher):
-    """Valid HMAC-SHA256 signature (non-Bearer) is accepted."""
-    import hmac as hmac_lib
-    import hashlib
-
+    """A correct HMAC-SHA256 signature in X-Forwarded-Authorization is accepted."""
     mock_future = mock.Mock()
     mock_future.result.return_value = "msg-123"
     mock_publisher.publish.return_value = mock_future
 
     payload = make_dbt_webhook_payload(status="Success", status_code=10)
-    body = json.dumps(payload).encode("utf-8")
-    secret = "test-secret"
-    valid_signature = hmac_lib.new(
-        secret.encode("utf-8"), body, hashlib.sha256
-    ).hexdigest()
-
-    mock_req = mock.Mock(spec=Request)
-    mock_req.get_data.return_value = body
-    mock_req.headers = {"authorization": valid_signature}
-
-    response = main.webhook_handler(mock_req)
-
-    assert response[1] == 200
-
-
-def test_any_bearer_token_accepted():
-    """Any Bearer token is accepted — the API Gateway rewrites the original
-    dbt Cloud token into its own JWT, so we cannot validate the value."""
-    payload = make_dbt_webhook_payload(status="Success", status_code=10)
-    request = make_mock_request(payload, signature="Bearer any-token-value")
+    request = make_mock_request(payload)
 
     response = main.webhook_handler(request)
 
     assert response[1] == 200
 
 
-def test_invalid_hmac_signature_rejected():
-    """Invalid HMAC signature (non-Bearer, wrong value) returns 403."""
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "Bearer any-token-value",
+        "invalid-hmac-value",
+        sign(b"a different body"),
+    ],
+)
+@mock.patch.object(main, "publisher")
+def test_wrong_signature_rejected(mock_publisher, signature):
+    """A Bearer token, a junk value or a signature of another body in
+    X-Forwarded-Authorization returns 403 and publishes nothing."""
     payload = make_dbt_webhook_payload(status="Success", status_code=10)
-    body = json.dumps(payload).encode("utf-8")
+    request = make_mock_request(payload, signature=signature)
 
-    mock_req = mock.Mock(spec=Request)
-    mock_req.get_data.return_value = body
-    mock_req.headers = {"authorization": "invalid-hmac-value"}
-
-    response = main.webhook_handler(mock_req)
+    response = main.webhook_handler(request)
 
     assert response[1] == 403
     assert "Invalid signature" in response[0]
+    mock_publisher.publish.assert_not_called()
+
+
+@mock.patch.object(main, "publisher")
+def test_signature_made_with_wrong_secret_rejected(mock_publisher):
+    """A signature made with a different secret returns 403."""
+    payload = make_dbt_webhook_payload(status="Success", status_code=10)
+    body = json.dumps(payload).encode("utf-8")
+    request = make_request_from_body(body, signature=sign(body, secret="other-secret"))
+
+    response = main.webhook_handler(request)
+
+    assert response[1] == 403
+    mock_publisher.publish.assert_not_called()
+
+
+@mock.patch.object(main, "publisher")
+def test_valid_signature_in_authorization_only_rejected(mock_publisher):
+    """The function reads only X-Forwarded-Authorization: a valid signature
+    sent in Authorization (with no X-Forwarded-Authorization) returns 400."""
+    payload = make_dbt_webhook_payload(status="Success", status_code=10)
+    body = json.dumps(payload).encode("utf-8")
+    mock_req = mock.Mock(spec=Request)
+    mock_req.get_data.return_value = body
+    mock_req.headers = Headers({"Authorization": sign(body)})
+
+    response = main.webhook_handler(mock_req)
+
+    assert response[1] == 400
+    mock_publisher.publish.assert_not_called()
+
+
+@mock.patch.object(main, "dbt_webhook_secret", "test-secret\n")
+@mock.patch.object(main, "publisher")
+def test_trailing_newline_in_secret_ignored(mock_publisher):
+    """A newline saved with the secret does not break a correct signature."""
+    mock_future = mock.Mock()
+    mock_future.result.return_value = "msg-123"
+    mock_publisher.publish.return_value = mock_future
+
+    payload = make_dbt_webhook_payload(status="Success", status_code=10)
+    request = make_mock_request(payload)
+
+    response = main.webhook_handler(request)
+
+    assert response[1] == 200
+
+
+@mock.patch.object(main, "dbt_webhook_secret", None)
+@mock.patch.object(main, "publisher")
+def test_missing_secret_rejects_every_request(mock_publisher):
+    """With no DBT_WEBHOOK_SECRET configured, even a signed request returns 403."""
+    payload = make_dbt_webhook_payload(status="Success", status_code=10)
+    request = make_mock_request(payload)
+
+    response = main.webhook_handler(request)
+
+    assert response[1] == 403
+    mock_publisher.publish.assert_not_called()
