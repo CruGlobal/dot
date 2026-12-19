@@ -25,7 +25,6 @@ from google.cloud.logging_v2.handlers import StructuredLogHandler
 
 logger = logging.getLogger("dbt_run_history")
 
-DEFAULT_DBT_BASE_URL = "https://kw745.us1.dbt.com/api/v2"
 DEFAULT_LOOKBACK_DAYS = 3
 TABLE_ID = "runs"
 
@@ -69,7 +68,7 @@ class DbtApiError(RuntimeError):
 
 def dbt_api_base() -> str:
     """The dbt Cloud API v2 base URL, without a trailing slash."""
-    base = (os.environ.get("DBT_BASE_URL") or DEFAULT_DBT_BASE_URL).rstrip("/")
+    base = os.environ["DBT_BASE_URL"].rstrip("/")
     return base if base.endswith("/api/v2") else f"{base}/api/v2"
 
 

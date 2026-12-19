@@ -11,6 +11,11 @@ TABLE = "elt-project.el_dbt_cloud.runs"
 LABELS = {"app": "dbt_run_history"}
 
 
+@pytest.fixture(autouse=True)
+def dbt_base_url(monkeypatch):
+    monkeypatch.setenv("DBT_BASE_URL", "https://dbt.example.com")
+
+
 def api_time(dt):
     return dt.strftime("%Y-%m-%d %H:%M:%S.%f+00:00")
 
@@ -19,16 +24,16 @@ def make_run(run_id, hours_ago, **extra):
     created = NOW - timedelta(hours=hours_ago)
     run = {
         "id": run_id,
-        "job_definition_id": 29236,
-        "project_id": 16814,
-        "environment_id": 17055,
+        "job_definition_id": 103,
+        "project_id": 101,
+        "environment_id": 102,
         "status_humanized": "Success",
         "is_complete": True,
         "created_at": api_time(created),
         "finished_at": api_time(created + timedelta(minutes=5)),
         "updated_at": api_time(created + timedelta(minutes=5)),
         "trigger": {"id": run_id * 10, "cause": "Kicked off from GitHub"},
-        "job": {"id": 29236, "name": "Slim CI", "project_id": 16814, "environment_id": 17055,
+        "job": {"id": 103, "name": "Slim CI", "project_id": 101, "environment_id": 102,
                 "job_type": "ci", "execute_steps": ["dbt build"], "settings": {"threads": 8}},
     }
     run.update(extra)
@@ -98,7 +103,7 @@ def test_reads_back_to_lookback_and_stops():
     runs = [make_run(i, hours_ago=(400 - i) / 2) for i in range(1, 400)]  # two runs an hour
     session = FakeSession(runs)
     since = NOW - timedelta(days=3)
-    got = main.fetch_runs_since(session, "10206", since, no_sleep)
+    got = main.fetch_runs_since(session, "1", since, no_sleep)
     assert sorted(r["id"] for r in got) == list(range(256, 400))
     assert all(main.parse_time(r["created_at"]) >= since for r in got)
     assert [c["offset"] for c in session.calls] == [0, 100]
@@ -110,7 +115,7 @@ def test_run_pushed_across_a_page_boundary_is_kept_once():
     runs = [make_run(i, hours_ago=150 - i) for i in range(1, 150)]
     new_run = make_run(150, hours_ago=0)
     session = FakeSession(runs, inserted_after_first_page=[new_run])
-    got = main.fetch_runs_since(session, "10206", NOW - timedelta(days=30), no_sleep)
+    got = main.fetch_runs_since(session, "1", NOW - timedelta(days=30), no_sleep)
     ids = [r["id"] for r in got]
     assert len(ids) == len(set(ids)) == 149
 
@@ -118,7 +123,7 @@ def test_run_pushed_across_a_page_boundary_is_kept_once():
 def test_retries_rate_limits_and_dropped_connections():
     runs = [make_run(1, hours_ago=1)]
     session = FakeSession(runs, script=[FakeResponse(429), requests.ConnectionError("reset"), FakeResponse(502)])
-    got = main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep)
+    got = main.fetch_runs_since(session, "1", NOW - timedelta(days=3), no_sleep)
     assert [r["id"] for r in got] == [1]
     assert len(session.calls) == 4
 
@@ -126,13 +131,13 @@ def test_retries_rate_limits_and_dropped_connections():
 def test_gives_up_after_max_attempts():
     session = FakeSession([], script=[FakeResponse(503)] * main.MAX_ATTEMPTS)
     with pytest.raises(main.DbtApiError, match="gave up"):
-        main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep)
+        main.fetch_runs_since(session, "1", NOW - timedelta(days=3), no_sleep)
 
 
 def test_client_error_is_not_retried():
     session = FakeSession([], script=[FakeResponse(401, {"status": {"user_message": "bad token"}})])
     with pytest.raises(main.DbtApiError, match="401"):
-        main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep)
+        main.fetch_runs_since(session, "1", NOW - timedelta(days=3), no_sleep)
     assert len(session.calls) == 1
 
 
@@ -140,12 +145,12 @@ def test_row_keeps_whole_record_with_short_job():
     run = make_run(7, hours_ago=2, finished_at=None, is_complete=False, status_humanized="Running")
     row = main.to_row(run, NOW)
     assert row["run_id"] == 7
-    assert row["job_id"] == 29236
+    assert row["job_id"] == 103
     assert row["finished_at"] is None
     assert row["created_at"] == (NOW - timedelta(hours=2)).isoformat()
     assert row["loaded_at"] == NOW.isoformat()
-    assert row["run_json"]["job"] == {"id": 29236, "name": "Slim CI", "project_id": 16814,
-                                      "environment_id": 17055, "job_type": "ci"}
+    assert row["run_json"]["job"] == {"id": 103, "name": "Slim CI", "project_id": 101,
+                                      "environment_id": 102, "job_type": "ci"}
     assert row["run_json"]["trigger"]["cause"] == "Kicked off from GitHub"
     assert "execute_steps" in run["job"], "the caller's record is not changed"
 
@@ -158,7 +163,7 @@ def test_row_columns_match_schema():
 def test_run_appends_with_labels():
     bq = FakeBigQuery()
     session = FakeSession([make_run(2, hours_ago=1), make_run(1, hours_ago=100)])
-    written = main.run(session, bq, "10206", TABLE, 3, LABELS, NOW, no_sleep)
+    written = main.run(session, bq, "1", TABLE, 3, LABELS, NOW, no_sleep)
     assert written == 1
     (table, exists_ok), = bq.created
     assert exists_ok and table.time_partitioning.field == "loaded_at"
@@ -173,14 +178,14 @@ def test_run_appends_with_labels():
 def test_no_runs_fails_without_writing():
     bq = FakeBigQuery()
     with pytest.raises(main.DbtApiError, match="no runs"):
-        main.run(FakeSession([]), bq, "10206", TABLE, 3, LABELS, NOW, no_sleep)
+        main.run(FakeSession([]), bq, "1", TABLE, 3, LABELS, NOW, no_sleep)
     assert bq.loads == []
 
 
 @pytest.mark.parametrize(
     "project, env",
-    [("cru-data-orchestration-prod", "prod"), ("cru-data-orchestration-stage", "stage"), ("", "dev"),
-     ("cru-dw-devs-someone", "dev")],
+    [("example-orchestration-prod", "prod"), ("example-orchestration-stage", "stage"), ("", "dev"),
+     ("example-devs-someone", "dev")],
 )
 def test_job_labels(project, env):
     labels = main.job_labels(project, "dbt-run-history-AB12C")
@@ -208,7 +213,7 @@ def test_api_that_ignores_offset_fails_instead_of_looping():
     runs = [make_run(i, hours_ago=(300 - i) / 100) for i in range(1, 300)]
     session = StuckSession(runs)
     with pytest.raises(main.DbtApiError, match="not paging"):
-        main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep)
+        main.fetch_runs_since(session, "1", NOW - timedelta(days=3), no_sleep)
     assert len(session.calls) == 2
 
 
@@ -216,19 +221,19 @@ def test_page_cap_fails_the_read():
     runs = [make_run(i, hours_ago=(1000 - i) / 1000) for i in range(1, 1000)]
     session = FakeSession(runs)
     with pytest.raises(main.DbtApiError, match="3 pages"):
-        main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep, max_pages=3)
+        main.fetch_runs_since(session, "1", NOW - timedelta(days=3), no_sleep, max_pages=3)
 
 
 def test_run_without_created_at_is_skipped_and_paging_continues():
     runs = [make_run(i, hours_ago=(400 - i) / 2) for i in range(1, 400)]
     runs[-1]["created_at"] = None  # run 399, on the first page
-    got = main.fetch_runs_since(FakeSession(runs), "10206", NOW - timedelta(days=3), no_sleep)
+    got = main.fetch_runs_since(FakeSession(runs), "1", NOW - timedelta(days=3), no_sleep)
     assert sorted(r["id"] for r in got) == list(range(256, 399))
 
 
 def test_timeout_is_retried():
     session = FakeSession([make_run(1, hours_ago=1)], script=[requests.Timeout("slow")])
-    got = main.fetch_runs_since(session, "10206", NOW - timedelta(days=3), no_sleep)
+    got = main.fetch_runs_since(session, "1", NOW - timedelta(days=3), no_sleep)
     assert [r["id"] for r in got] == [1]
 
 
@@ -237,8 +242,8 @@ def test_main_loads_to_the_configured_table(monkeypatch, raw_token):
     bq = FakeBigQuery()
     session = FakeSession([make_run(1, hours_ago=1)])
     for key, value in {
-        "DBT_TOKEN": raw_token, "DBT_ACCOUNT_ID": "10206", "BIGQUERY_PROJECT_NAME": "elt-project",
-        "BIGQUERY_DATASET_NAME": "el_dbt_cloud", "GOOGLE_CLOUD_PROJECT": "cru-data-orchestration-prod",
+        "DBT_TOKEN": raw_token, "DBT_ACCOUNT_ID": "1", "BIGQUERY_PROJECT_NAME": "elt-project",
+        "BIGQUERY_DATASET_NAME": "el_dbt_cloud", "GOOGLE_CLOUD_PROJECT": "example-orchestration-prod",
         "CLOUD_RUN_EXECUTION": "dbt-run-history-x1",
     }.items():
         monkeypatch.setenv(key, value)
@@ -251,3 +256,9 @@ def test_main_loads_to_the_configured_table(monkeypatch, raw_token):
     assert config.labels["dbt_run_history_env"] == "prod"
     assert config.labels["dbt_run_history_session_id"] == "dbt-run-history-x1"
     assert session.headers["Authorization"] == "Token t"
+
+
+def test_dbt_base_url_is_required(monkeypatch):
+    monkeypatch.delenv("DBT_BASE_URL", raising=False)
+    with pytest.raises(KeyError):
+        main.dbt_api_base()
