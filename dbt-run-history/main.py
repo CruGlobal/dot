@@ -1,10 +1,10 @@
 """Daily copy of dbt Cloud run history into `el_dbt_cloud.runs`.
 
 dbt Cloud keeps runs for 365 days and is the only record of a run that timed out or was cancelled,
-so every job's runs are kept here (dse-dbt reads them for the CI run ledger and job history). Each
+so every job's runs are kept here, for the dse-dbt CI run ledger and job history. Each
 execution re-pulls the last LOOKBACK_DAYS days and appends them: a run still going at pull time is
 read again in its final state the next day, and a missed day fills in on its own. The table holds
-repeats by design; dse-dbt's staging model keeps the newest row per run_id.
+repeats by design; a reader keeps the newest loaded_at per run_id.
 
 Each row keeps the run's whole API record in `run_json`, so a field not picked out as a column
 today can still be read after dbt Cloud has dropped the run.
@@ -39,7 +39,7 @@ RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 APP_LABEL = "dbt_run_history"
 
 # The job definition is large (every step and setting) and the same on every run, so only the
-# fields that say which job ran are kept. The hand-loaded snapshot of the first year has the same shape.
+# fields that say which job ran are kept. A hand-loaded snapshot must keep the same fields.
 JOB_FIELDS = ("id", "name", "project_id", "environment_id", "job_type")
 
 SCHEMA = [
