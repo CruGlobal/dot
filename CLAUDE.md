@@ -2,6 +2,16 @@
 
 Cloud Functions that orchestrate data pipeline operations (dbt runs, Fivetran triggers, Google Sheets sync, data processing).
 
+## Security rules
+
+Every review of a dot change, by a person or by Claude, checks all five rules, including a docs-only change. The review says for each rule whether the change passes it, breaks it (a finding), or does not touch it.
+
+1. **Outside requests are checked.** Every endpoint that takes outside requests checks who is calling, with a signature or token verified against a secret. It rejects the request when the check is missing or fails, and a test proves that an unsigned or badly signed request is rejected. Check what any gateway or proxy in front of the endpoint does to the headers.
+2. **Nothing internal in this public repo.** No secrets, internal hostnames, project IDs or example requests, in code or docs. Secrets live in Secret Manager.
+3. **One service account per function or service.** Each function, Cloud Run job or service runs as its own service account with only the roles it needs, never the default compute service account. Service accounts and their roles are set in cru-terraform.
+4. **No secrets or write tokens for pull-request code.** A workflow that runs code from a pull request gets no secrets and no write token. Look for `pull_request_target`, a checkout of the pull request's head, a `permissions:` block broader than the job needs, and a secret passed to a job that runs pull-request code. Every workflow declares its own `permissions:` block.
+5. **Run `/security-review`.** Before merging a change to an endpoint, sign-in, IAM or a workflow, run `/security-review` in Claude Code on the diff and resolve what it finds.
+
 ## Environments & Deployment
 
 | Environment | Branch | GCP Project ID |
