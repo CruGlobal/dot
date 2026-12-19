@@ -74,7 +74,7 @@ jobs:
           # pytest runs pull-request code; keep the token out of .git/config.
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
